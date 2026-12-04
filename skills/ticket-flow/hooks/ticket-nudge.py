@@ -21,6 +21,13 @@ and fizzy_card == ticket), this hook moves that state file — and its check
 pins — to the current session and says so. Only released loops are adopted;
 a loop another live session still owns is left alone. UNTIL_STATE_DIR
 redirects (tests).
+
+Handoff without a loop: the until gate lets a session with no loop armed
+release itself at the context budget by writing a "handoff_only" state
+(note + optional ticket, no check). "continue <ticket>" then consumes that
+state instead of adopting it (there is no loop to move) and points the new
+session at the note; non-ticket work resumes with "continue from handoff
+<note path>", which this hook answers the same way, without a ticket nudge.
 """
 import json
 import os
@@ -42,6 +49,46 @@ TICKET_RE = re.compile(
 NOT_TICKET_RE = re.compile(r"(?:\bpr|pull|\bmr|port|line|version|\bv)\s*#?\s*$",
                            re.I)
 SKIP_PREFIXES = ("Stop hook feedback", "Base directory for this skill", "<")
+HANDOFF_RE = re.compile(r"^\s*continue from handoff\s+(\S+)\s*$", re.I)
+
+
+def _same_path(a, b):
+    try:
+        return (os.path.realpath(os.path.expanduser(str(a)))
+                == os.path.realpath(os.path.expanduser(str(b))))
+    except Exception:
+        return False
+
+
+def resume_from_note(note):
+    """'continue from handoff <note>': consume the matching release."""
+    try:
+        names = sorted(os.listdir(STATE_DIR))
+    except Exception:
+        names = []
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        path = os.path.join(STATE_DIR, name)
+        try:
+            with open(path) as f:
+                state = json.load(f)
+        except Exception:
+            continue
+        handoff = state.get("handoff")
+        if (state.get("handoff_only") and isinstance(handoff, dict)
+                and _same_path(handoff.get("note"), note)):
+            try:
+                os.remove(path)
+            except Exception:
+                pass
+            break
+    if not os.path.isfile(os.path.expanduser(note)):
+        return (f"[ticket-nudge] The handoff note {note} does not exist (it is "
+                f"pruned after 7 days). Ask the user where the work stood.")
+    return (f"[ticket-nudge] Resuming work an earlier session handed off at "
+            f"its context budget. Read the handoff note {note} FIRST and "
+            f"continue from its next step; do not re-derive what it records.")
 
 
 def find_ticket(prompt):
@@ -74,6 +121,21 @@ def adopt(ticket, session):
         handoff = state.get("handoff")
         if not handoff or str(state.get("fizzy_card")) != str(ticket):
             continue
+        note = handoff.get("note") if isinstance(handoff, dict) else None
+        if state.get("handoff_only"):
+            # a release without a loop: nothing to move, just consume it
+            try:
+                os.remove(path)
+            except Exception:
+                return None
+            return (
+                f"[ticket-nudge] An earlier session on #{ticket} handed off at "
+                f"its context budget (no /until loop was armed). Read the "
+                f"handoff note FIRST"
+                + (f" ({note})" if note else " (the ticket memory file)")
+                + " and continue from its next step; do not re-pull or "
+                "re-derive what it records. Arm a loop if that step has a "
+                "check.")
         old = state.get("session_id") or name[:-5]
         state.pop("handoff", None)
         state.pop("notice_sig", None)
@@ -96,7 +158,6 @@ def adopt(ticket, session):
         phases = state.get("phases") or []
         active = next((p for p in phases
                        if p.get("status") not in ("met", "exhausted")), None)
-        note = handoff.get("note") if isinstance(handoff, dict) else None
         return (
             f"[ticket-nudge] Adopted the in-flight /until loop for #{ticket} "
             f"from an earlier session (goal: {state.get('goal', '?')}; "
@@ -114,7 +175,14 @@ def main():
         data = json.load(sys.stdin)
     except Exception:
         return
-    ticket = find_ticket(data.get("prompt") or "")
+    prompt = data.get("prompt") or ""
+    m = HANDOFF_RE.match(prompt)
+    if m:
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit",
+            "additionalContext": resume_from_note(m.group(1))}}))
+        return
+    ticket = find_ticket(prompt)
     if not ticket:
         return
     session = data.get("session_id") or "_nosession"

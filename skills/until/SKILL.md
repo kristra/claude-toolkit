@@ -256,6 +256,27 @@ What to do when told:
 3. If the user keeps working in this session anyway, remove `"handoff"` from
    the state so the gate evaluates again.
 
+**No loop armed.** At 200k the one-time block also covers sessions without a
+loop. Releasing works the same way, but there is no loop to hand over. The
+block names the exact file to write with the Write tool,
+`~/.claude/until/state/<session>.json`:
+`{"handoff_only": true, "session_id", "created_at", "goal", "fizzy_card"
+(number or null), "handoff": {"at", "note"}}`. The note goes in the ticket
+memory file for ticket work. Otherwise it goes in
+`~/.claude/until/state/<session>.handoff.md`. The next stop treats the
+release like a handed-off loop. Auto-clear then types `continue <ticket>`,
+or `continue from handoff <note path>` when there is no ticket. The
+ticket-nudge hook consumes the release and points the fresh session at the
+note. If the user takes it back, delete `"handoff"` and the gate removes the
+file. Do not release while a background task or agent of this session still
+has to report back.
+
+**Housekeeping.** At most once an hour, any session's stop sweeps the state
+dir. State files whose lease ran out (24 h, or 7 days when parked or handed
+off) and that have not been touched for an hour are removed, with their pins.
+Context markers and `*.handoff.md` notes older than 7 days are pruned, and
+nudge markers older than 30 days. Each sweep is logged as `swept`.
+
 Do not argue with the number or defer the note: writing it costs one turn,
 carrying 300k of stale context costs every turn after.
 

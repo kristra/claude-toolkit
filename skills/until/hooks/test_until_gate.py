@@ -263,10 +263,21 @@ LR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
 open(ROUTING, "w").close()
 
 
-def lr(*args):
-    p = subprocess.run(["python3", LR, *args], capture_output=True, text=True, env=ENV)
+def lr(*args, env=None):
+    p = subprocess.run(["python3", LR, *args], capture_output=True, text=True,
+                       env=env or dict(ENV, UNTIL_SHADOW="1"))
     return json.loads(p.stdout) if p.stdout.strip().startswith("{") else p
 
+
+off = [lr("start", "--session", "s8", "--ticket", str(t), "--phase", "impl",
+          "--model", "haiku", "--lint", "pass", env=ENV)["shadow"]
+       for t in range(3000, 3010)]
+check("shadow sampling retired by default", not any(off))
+forced = lr("start", "--session", "s8", "--ticket", "1", "--phase", "impl",
+            "--model", "haiku", "--lint", "pass", "--shadow", env=ENV)
+check("start --shadow forces one", forced["shadow"] is True
+      and forced["shadow_model"] == "opus")
+open(ROUTING, "w").close()
 
 shadows = [lr("start", "--session", "s9", "--ticket", str(t), "--phase", "impl",
               "--model", "haiku", "--lint", "pass")["shadow"]
@@ -395,6 +406,11 @@ check("no loop, under hard: silent", gate2(180_000, sid="ctx1") == {})
 r = gate2(210_000, sid="ctx1")
 check("no loop, over hard: blocks once", r.get("decision") == "block"
       and "context budget" in r.get("reason", "") and "210k" in r["reason"])
+check("no loop, over hard: says how to release without a loop",
+      os.path.join(STATE_DIR, "ctx1.json") in r["reason"]
+      and '"handoff_only": true' in r["reason"]
+      and "ctx1.handoff.md" in r["reason"]
+      and "continue from handoff" in r["reason"])
 check("no loop, same level: silent", gate2(215_000, sid="ctx1") == {})
 check("no loop, next step: blocks again",
       gate2(320_000, sid="ctx1").get("decision") == "block")
@@ -406,6 +422,9 @@ check("stop_hook_active: never blocks",
 check("budget can be disabled",
       gate2(400_000, sid="ctx3", env=dict(ENV, UNTIL_CTX_DISABLE="1")) == {})
 check("no transcript: silent", gate2(sid="ctx4") == {})
+r = gate2(210_000, sid="")
+check("no session id: plain handoff advice, no state path",
+      r.get("decision") == "block" and "handoff_only" not in r["reason"])
 
 # 18. context budget at a phase boundary (soft limit)
 dag = {**base, "goal": "ctx dag", "phases": [
@@ -565,7 +584,107 @@ ac_state()
 r = ac_gate(env=env_noterm)
 check("auto-clear needs iTerm", "not in iTerm" in r.get("systemMessage", "")
       and typed() == "")
+
+# ---- 23. handoff without a loop (handoff_only) ----
+ac_state(handoff_only=True, check_cmd=None, fizzy_card=3343)
+r = ac_gate()
+check("handoff_only auto-clears with continue <ticket>",
+      "session handed off" in r.get("systemMessage", "")
+      and "continue 3343" in typed() and read() is not None)
+log_rows = [json.loads(l) for l in open(os.path.join(TMP, "log.jsonl"))]
+check("handoff_only auto_clear logged as unarmed",
+      log_rows[-1]["event"] == "auto_clear" and log_rows[-1]["armed"] is False)
+
+ac_state(handoff_only=True, check_cmd=None, fizzy_card=None)
+r = ac_gate()
+check("handoff_only without a ticket resumes from the note",
+      f"continue from handoff {NOTE}" in typed())
+
+ac_state(handoff_only=True, check_cmd=None, fizzy_card=None,
+         handoff={"at": time.time(), "note": os.path.join(TMP, "a b.md")})
+r = ac_gate()
+check("note path with a space: skipped, not mistyped",
+      "skipped" in r.get("systemMessage", "") and typed() == "")
+
+ac_state(handoff_only=True, check_cmd=None)
+st = read()
+st.pop("handoff")
+write(st)
+r = ac_gate()
+check("handoff_only taken back: removed silently", r == {} and read() is None)
+
+ac_state(handoff_only=True, check_cmd=None, created_at=time.time() - 8 * 86400)
+r = ac_gate()
+check("handoff_only past its lease: removed", read() is None and typed() == "")
+
+ac_state(handoff_only=False, fizzy_card=None)
+r = ac_gate()
+check("a real loop still needs a ticket to auto-clear",
+      "skipped" in r.get("systemMessage", "") and typed() == "")
 os.remove(SP)
+
+# ---- 24. sweep: dead sessions' state and old side files ----
+STAMP = os.path.join(TMP, "sweep.stamp")
+OLD = time.time() - 9 * 86400
+
+
+def put_state(sid, st, mtime=None):
+    path = os.path.join(STATE_DIR, sid + ".json")
+    with open(path, "w") as f:
+        json.dump({"session_id": sid, **st}, f)
+    if mtime:
+        os.utime(path, (mtime, mtime))
+    return path
+
+
+def aged(path, mtime=OLD, body="x"):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    open(path, "w").write(body)
+    os.utime(path, (mtime, mtime))
+    return path
+
+
+dead_parked = put_state("dead1", {"goal": "3295 parked", "created_at": OLD,
+                                  "questions": [{"id": 1, "q": "?"}]}, OLD)
+dead_loop = put_state("dead2", {"goal": "3465 loop", "check_cmd": "false",
+                                "created_at": time.time() - 2 * 86400},
+                      time.time() - 2 * 86400)
+young_parked = put_state("alive1", {"goal": "parked 2d", "created_at":
+                                    time.time() - 2 * 86400,
+                                    "questions": [{"id": 1, "q": "?"}]},
+                         time.time() - 2 * 86400)
+busy = put_state("busy1", {"goal": "touched just now", "check_cmd": "false",
+                           "created_at": OLD})
+orphan_pin = aged(os.path.join(TMP, "pins", "dead2.json"))
+live_pin = aged(os.path.join(TMP, "pins", "alive1.json"))
+old_ctx = aged(os.path.join(TMP, "ctx", "gone.json"))
+new_ctx = aged(os.path.join(TMP, "ctx", "recent.json"), time.time())
+old_note = aged(os.path.join(STATE_DIR, "gone.handoff.md"))
+old_nudge = aged(os.path.join(TMP, "nudged", "gone-3295"), time.time() - 40 * 86400)
+new_nudge = aged(os.path.join(TMP, "nudged", "recent-3295"), OLD)
+if os.path.exists(STAMP):
+    os.remove(STAMP)
+gate2(sid="sweeper")
+check("sweep expires a dead parked loop past 7 days",
+      not os.path.exists(dead_parked))
+check("sweep expires a dead unparked loop past 24 h",
+      not os.path.exists(dead_loop) and not os.path.exists(orphan_pin))
+check("sweep keeps a parked loop inside its lease",
+      os.path.exists(young_parked) and os.path.exists(live_pin))
+check("sweep keeps a state file touched in the last hour", os.path.exists(busy))
+check("sweep prunes old ctx markers, keeps recent",
+      not os.path.exists(old_ctx) and os.path.exists(new_ctx))
+check("sweep prunes week-old handoff notes", not os.path.exists(old_note))
+check("sweep prunes month-old nudge markers only",
+      not os.path.exists(old_nudge) and os.path.exists(new_nudge))
+log_rows = [json.loads(l) for l in open(os.path.join(TMP, "log.jsonl"))]
+sw = [x for x in log_rows if x["event"] == "swept"]
+check("sweep logged", sw and set(sw[-1]["expired"]) == {"3295 parked", "3465 loop"})
+dead3 = put_state("dead3", {"goal": "later", "created_at": OLD}, OLD)
+gate2(sid="sweeper")
+check("sweep runs at most once an hour", os.path.exists(dead3))
+for p_ in (young_parked, busy, dead3):
+    os.remove(p_)
 
 print(f"\n{ok} passed, {fail} failed")
 sys.exit(1 if fail else 0)
