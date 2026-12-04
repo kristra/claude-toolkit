@@ -7,6 +7,7 @@ decision is made here, not by memory.
 
   log-route.py start  --session S --ticket N --phase P --model haiku|sonnet|opus
                       --lint pass|gap|n/a [--kind impl|verify] [--note "..."]
+                      [--shadow]
       -> prints {"route_id": ..., "shadow": bool, "shadow_model": ...}
   log-route.py finish ROUTE_ID --tokens N --duration S --outcome "..."
   log-route.py shadow ROUTE_ID --model M --tokens N --duration S
@@ -15,10 +16,19 @@ decision is made here, not by memory.
   log-route.py skip-shadow ROUTE_ID --reason "..."
   log-route.py summary
 
-Shadow rule (impl routes only): due when sha1(session:ticket:phase) % 5 == 0,
-or when the last SHADOW_CATCHUP impl routes all went unshadowed. The old
-`ticket % 5 == 0` rule sampled nothing for weeks because consecutive tickets
-rarely land on a multiple of 5. A skip is logged with its reason, never silent.
+Shadow sampling is RETIRED by default (4 Dec 2026). It answered its
+question: across 8 comparisons (13-24 Nov), Opus re-running Haiku's
+lint-pass briefs was diff-equivalent 6/6, and Haiku re-running Opus's
+lint-gap briefs missed material behaviour 2/2, so the brief-lint routing
+holds. 36 of 44 sampled routes were skipped anyway (single bench device,
+shared staging, local-only branches, paid labelling), and none ran after
+24 Nov. `start` therefore always answers "shadow": false unless
+UNTIL_SHADOW=1 is set (or `start --shadow` forces one), for a deliberate
+recalibration run, e.g. after a model change.
+
+Rule when enabled (impl routes only): due when
+sha1(session:ticket:phase) % 5 == 0, or when the last SHADOW_CATCHUP impl
+routes all went unshadowed. A skip is logged with its reason, never silent.
 
 Set UNTIL_ROUTING_PATH to redirect the file (tests).
 """
@@ -65,7 +75,12 @@ def find_start(route_id):
     sys.exit(f"log-route: no start row for route_id {route_id}")
 
 
+SHADOW_ON = os.environ.get("UNTIL_SHADOW") == "1"
+
+
 def shadow_due(session, ticket, phase):
+    if not SHADOW_ON:
+        return False, None
     h = int(hashlib.sha1(f"{session}:{ticket}:{phase}".encode()).hexdigest(), 16)
     if h % SAMPLE_MOD == 0:
         return True, "hash"
@@ -82,8 +97,11 @@ def cmd_start(a):
     route_id = hashlib.sha1(
         f"{a.session}:{a.ticket}:{a.phase}:{a.kind}:{time.time()}".encode()
     ).hexdigest()[:10]
-    shadow, why = (shadow_due(a.session, a.ticket, a.phase)
-                   if a.kind == "impl" else (False, None))
+    if a.shadow:
+        shadow, why = True, "forced"
+    else:
+        shadow, why = (shadow_due(a.session, a.ticket, a.phase)
+                       if a.kind == "impl" else (False, None))
     append({"event": "start", "route_id": route_id, "session": a.session,
             "ticket": a.ticket, "phase": a.phase, "kind": a.kind,
             "model": a.model, "tier": TIER[a.model], "brief_lint": a.lint,
@@ -158,6 +176,8 @@ def main():
     s.add_argument("--lint", required=True, choices=["pass", "gap", "n/a"])
     s.add_argument("--kind", default="impl", choices=["impl", "verify"])
     s.add_argument("--note", default=None)
+    s.add_argument("--shadow", action="store_true",
+                   help="force a shadow for this route (recalibration)")
     f = sub.add_parser("finish")
     f.add_argument("route_id")
     f.add_argument("--tokens", type=int, default=None)

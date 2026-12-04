@@ -103,6 +103,30 @@ put("old5", {**loop, "fizzy_card": "3229", "session_id": "old5",
 check("string card id adopted", "Adopted" in nudge("resume 3229", "s5"))
 os.remove(os.path.join(STATE, "s5.json"))
 
+# 5b. a release WITHOUT a loop (handoff_only) is consumed, not adopted
+put("ho", {"handoff_only": True, "session_id": "ho", "fizzy_card": 3343,
+           "goal": "debug 3343", "handoff": {"at": 1, "note": "/mem/t3343.md"}})
+out = nudge("continue 3343", "fresh")
+check("handoff_only consumed on continue <ticket>",
+      "handed off" in out and "/mem/t3343.md" in out and "Adopted" not in out
+      and get("ho") is None and get("fresh") is None)
+check("handoff_only still nudges ticket-flow", "ticket-flow" in out)
+
+# 5c. non-ticket work resumes from the note path
+NOTE = os.path.join(STATE, "ho2.handoff.md")
+open(NOTE, "w").write("next step: rerun the QA flow")
+put("ho2", {"handoff_only": True, "session_id": "ho2", "fizzy_card": None,
+            "goal": "QA OTA", "handoff": {"at": 1, "note": NOTE}})
+out = nudge("continue from handoff " + NOTE, "fresh2")
+check("continue from handoff points at the note",
+      NOTE in out and "FIRST" in out and "ticket-flow" not in out)
+check("continue from handoff consumes the release", get("ho2") is None)
+check("uuid digits in the note path are not a ticket",
+      "ticket-flow" not in nudge("continue from handoff /x/0463ab3b-4b65-4629"
+                                 "-8919-42492a611765.handoff.md", "fresh3"))
+check("missing note says so", "does not exist" in nudge(
+    "continue from handoff /nope/x.handoff.md", "fresh4"))
+
 
 def pr(command, stdout, session="p1"):
     return run("pr-arm-nudge.py", {

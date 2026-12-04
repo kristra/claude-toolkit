@@ -53,6 +53,16 @@ Extras, all deterministic:
     further 100k) it says so once, also in sessions with no loop armed.
     UNTIL_CTX_SOFT / UNTIL_CTX_HARD / UNTIL_CTX_STEP override;
     UNTIL_CTX_DISABLE=1 turns it off.
+  - handoff without a loop: when the hard budget fires in a session with no
+    loop armed, the block tells the model to write the handoff note and a
+    "handoff_only" state file (no check). That makes the stop below release
+    the session and lets auto-clear type /clear plus "continue <ticket>" (or
+    "continue from handoff <note>" for non-ticket work), so cutting a big
+    context no longer depends on a loop having been armed.
+  - sweep: at most once an hour, any stop expires other sessions' state files
+    whose lease ran out (they used to expire only on their own session's next
+    stop, which a finished session never has), and prunes old pins, context
+    markers, handoff notes and nudge markers.
   - handoff: a state with "handoff" set is released — stops pass, nothing is
     checked, lease 7 days — until a fresh session adopts it (ticket-nudge
     moves the state file when the user says "continue <ticket>").
@@ -116,6 +126,13 @@ AUTO_CLEAR_NOTE_MAX_AGE = 1800  # the handoff note must be this fresh (s)
 # command not found). They say nothing about the goal, so they burn no try.
 BROKEN_CHECK_RCS = (126, 127)
 BROKEN_CHECK_MAX_NAGS = 3
+# Housekeeping sweep (see sweep()).
+SWEEP_EVERY_SECONDS = 3600
+SWEEP_QUIET_SECONDS = 3600        # a state file touched this recently is live
+AUX_MAX_AGE_SECONDS = 7 * 24 * 3600     # pins, ctx markers, handoff notes
+NUDGE_MAX_AGE_SECONDS = 30 * 24 * 3600
+NUDGE_DIR = os.environ.get(
+    "UNTIL_NUDGE_DIR", os.path.join(os.path.dirname(STATE_DIR), "nudged"))
 HANDOFF_FIELDS = ("the current decision/recommendation, the facts established "
                   "(each with the command that verifies it), open approvals "
                   "and questions, the exact next step with its check, and "
@@ -269,7 +286,12 @@ def ctx_block_note(state, tokens, boundary):
 
 
 def budget_only(hook_input, session_id):
-    """No loop armed: still enforce the hard context budget, once per level."""
+    """No loop armed: still enforce the hard context budget, once per level.
+
+    The block also says how to release the session for a fresh one without a
+    loop: a handoff note plus a "handoff_only" state file, which the next
+    stop treats like a handed-off loop (and auto-clears, when enabled).
+    """
     if hook_input.get("stop_hook_active"):
         return
     tokens = context_tokens(hook_input.get("transcript_path"))
@@ -277,22 +299,158 @@ def budget_only(hook_input, session_id):
         return
     log("ctx_hard", {"session_id": session_id}, extra={"tokens": tokens,
                                                        "armed": False})
-    out({"decision": "block", "reason":
-         f"[context budget — shown once at this level] This session's context "
-         f"is {tokens // 1000}k tokens (hard budget {CTX_HARD // 1000}k). "
-         f"Every further turn re-reads all of it, and any pause over "
-         f"{CACHE_TTL_SECONDS // 60} min re-writes all of it.\n"
-         f"If the work is finished or within a few turns of finished, just "
-         f"say so and stop. Otherwise:\n"
-         f"1. Ticket work: update the ticket memory file with "
-         f"{HANDOFF_FIELDS}. Non-ticket work: give the user the same state "
-         f"in at most 8 lines (no new file).\n"
-         f"2. End the turn with ONE line: where the handoff is, and that "
-         f"continuing in a fresh session (`/clear`, then \"continue "
-         f"<ticket>\" or the 8 lines pasted back) is the cheap way on.\n"
-         f"3. Anything multi-step that must still happen in this session "
-         f"goes to a subagent (Agent tool), so its tool output stays out of "
-         f"this context."})
+    out({"decision": "block", "reason": budget_only_reason(session_id, tokens)})
+
+
+def budget_only_reason(session_id, tokens):
+    now = int(time.time())
+    head = (f"[context budget — shown once at this level] This session's "
+            f"context is {tokens // 1000}k tokens (hard budget "
+            f"{CTX_HARD // 1000}k). Every further turn re-reads all of it, "
+            f"and any pause over {CACHE_TTL_SECONDS // 60} min re-writes all "
+            f"of it.\nIf the work is finished or within a few turns of "
+            f"finished, just say so and stop. If a background task or agent "
+            f"of THIS session still has to report back, keep the session: "
+            f"push the remaining multi-step work into subagents (Agent tool) "
+            f"and say so in one line. Otherwise hand off:\n")
+    if not session_id:
+        return head + (
+            f"1. Ticket work: update the ticket memory file with "
+            f"{HANDOFF_FIELDS}. Non-ticket work: give the user the same state "
+            f"in at most 8 lines.\n2. End the turn with ONE line: where the "
+            f"handoff is, and that `/clear` then \"continue <ticket>\" (or "
+            f"the 8 lines pasted back) is the cheap way on.")
+    note = os.path.join(STATE_DIR, f"{session_id}.handoff.md")
+    state_path = os.path.join(STATE_DIR, f"{session_id}.json")
+    tmpl = json.dumps({
+        "handoff_only": True, "session_id": session_id, "created_at": now,
+        "goal": "<one line: what the next session continues>",
+        "fizzy_card": "<ticket number, or null>",
+        "handoff": {"at": now, "note": "<note path>"}})
+    tail = ("The gate then types `/clear` and the resume line into this "
+            "terminal itself a few seconds after the turn ends."
+            if AUTO_CLEAR else
+            "Then the user types `/clear` and the resume line.")
+    return head + (
+        f"1. Write the handoff note: {HANDOFF_FIELDS}. Ticket work: into the "
+        f"ticket memory file. Other work: into {note} (Write tool).\n"
+        f"2. Release this session — Write tool, exactly this file:\n"
+        f"   {state_path}\n   {tmpl}\n"
+        f"   (fizzy_card as a number, or null for non-ticket work; note = the "
+        f"path from step 1.)\n"
+        f"3. End the turn with ONE line: handoff written, resume with "
+        f"\"continue <ticket>\" or \"continue from handoff <note path>\". "
+        f"{tail}")
+
+
+def lease_expired(state, now=None):
+    """Same lease the gate applies on a session's own stop."""
+    now = now or time.time()
+    open_blocking = any(
+        not q.get("answer") and (q.get("type") != "approval" or q.get("blocking"))
+        for q in (state.get("questions") or []))
+    lease = (PARKED_MAX_AGE_SECONDS if (open_blocking or state.get("handoff"))
+             else MAX_AGE_SECONDS)
+    return now - float(state.get("created_at", 0)) > lease
+
+
+def _prune(directory, max_age, now, keep=()):
+    n = 0
+    try:
+        names = os.listdir(directory)
+    except Exception:
+        return 0
+    for name in names:
+        path = os.path.join(directory, name)
+        try:
+            if (name.split(".")[0] not in keep and os.path.isfile(path)
+                    and now - os.path.getmtime(path) > max_age):
+                os.remove(path)
+                n += 1
+        except Exception:
+            pass
+    return n
+
+
+def sweep(current_session):
+    """Expire other sessions' dead state and prune old side files.
+
+    A state file used to expire only on its own session's next stop; a
+    session that ended (or was /clear-ed) never stops again, so its loop sat
+    in the state dir for weeks and could be adopted by mistake. Runs at most
+    once an hour, from any session's stop, under the same lease rule.
+    """
+    now = time.time()
+    stamp = os.path.join(os.path.dirname(STATE_DIR), "sweep.stamp")
+    try:
+        if now - os.path.getmtime(stamp) < SWEEP_EVERY_SECONDS:
+            return
+    except Exception:
+        pass
+    try:
+        os.makedirs(os.path.dirname(stamp), exist_ok=True)
+        with open(stamp, "w") as f:
+            f.write(str(now))
+    except Exception:
+        return
+    expired, live = [], set()
+    try:
+        names = os.listdir(STATE_DIR)
+    except Exception:
+        names = []
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        sid, path = name[:-5], os.path.join(STATE_DIR, name)
+        try:
+            quiet = now - os.path.getmtime(path) > SWEEP_QUIET_SECONDS
+            with open(path) as f:
+                state = json.load(f)
+        except Exception:
+            try:
+                if now - os.path.getmtime(path) > AUX_MAX_AGE_SECONDS:
+                    os.remove(path)
+            except Exception:
+                pass
+            continue
+        if sid == current_session or not quiet or not lease_expired(state, now):
+            live.add(sid)
+            continue
+        try:
+            os.remove(path)
+        except Exception:
+            continue
+        drop_pins({"session_id": sid})
+        expired.append(str(state.get("goal") or sid)[:60])
+    counts = {
+        "pins": _prune(PINS_DIR, MAX_AGE_SECONDS, now, keep=live),
+        "ctx": _prune(CTX_DIR, AUX_MAX_AGE_SECONDS, now),
+        "notes": _prune_notes(now, live),
+        "nudged": _prune(NUDGE_DIR, NUDGE_MAX_AGE_SECONDS, now),
+    }
+    if expired or any(counts.values()):
+        log("swept", {"session_id": current_session},
+            extra={"expired": expired, **counts})
+
+
+def _prune_notes(now, live):
+    """Handoff notes (<sid>.handoff.md) older than a week, unless still owned."""
+    n = 0
+    try:
+        names = os.listdir(STATE_DIR)
+    except Exception:
+        return 0
+    for name in names:
+        if not name.endswith(".handoff.md") or name[:-11] in live:
+            continue
+        path = os.path.join(STATE_DIR, name)
+        try:
+            if now - os.path.getmtime(path) > AUX_MAX_AGE_SECONDS:
+                os.remove(path)
+                n += 1
+        except Exception:
+            pass
+    return n
 
 
 def load_flake_patterns():
@@ -610,6 +768,17 @@ def route_logged(state, phase):
     return False
 
 
+def resume_prompt(state):
+    """The line a fresh session is started with, or None if there is none."""
+    card = state.get("fizzy_card")
+    if card and str(card).isdigit():
+        return f"continue {card}"
+    note = (state.get("handoff") or {}).get("note")
+    if state.get("handoff_only") and note and not re.search(r"\s", str(note)):
+        return f"continue from handoff {note}"
+    return None
+
+
 def auto_clear(state):
     """Start the detached typer for a handed-off loop. Returns (fired, why).
 
@@ -625,11 +794,12 @@ def auto_clear(state):
         return False, None
     term = os.environ.get("ITERM_SESSION_ID")
     card = state.get("fizzy_card")
+    prompt = resume_prompt(state)
     note = handoff.get("note")
     why = None
     if not term:
         why = "not in iTerm"
-    elif not card:
+    elif not prompt:
         why = "the loop has no fizzy_card to continue by"
     elif not note or not os.path.isfile(os.path.expanduser(str(note))):
         why = "the handoff note file does not exist"
@@ -652,7 +822,7 @@ def auto_clear(state):
                                    "auto-clear.log"), "a")
         subprocess.Popen(
             [AUTO_CLEAR_CMD, "--session", term, "--delay", "3", "--wait", "30",
-             f"continue {card}"],
+             prompt],
             stdin=subprocess.DEVNULL, stdout=errlog, stderr=errlog,
             start_new_session=True)
     except Exception as e:
@@ -660,7 +830,9 @@ def auto_clear(state):
         log("auto_clear_skipped", state, extra={"why": str(e)})
         return False, str(e)
     handoff["auto_clear_at"] = time.time()
-    log("auto_clear", state, extra={"card": card})
+    log("auto_clear", state, extra={"card": card, "prompt": prompt,
+                                    **({"armed": False}
+                                       if state.get("handoff_only") else {})})
     return True, None
 
 
@@ -683,6 +855,8 @@ def main():
         sys.exit(0)
 
     session_id = hook_input.get("session_id") or ""
+    if not hook_input.get("stop_hook_active"):
+        sweep(session_id)
     candidates = []
     if session_id:
         candidates.append(os.path.join(STATE_DIR, f"{session_id}.json"))
@@ -700,6 +874,14 @@ def main():
         sys.exit(0)
 
     state.setdefault("session_id", session_id)
+    if state.get("handoff_only") and (not state.get("handoff")
+                                      or lease_expired(state)):
+        # A release without a loop that the user took back ("keep working
+        # here" drops the flag) or that nobody resumed: nothing to evaluate.
+        os.remove(state_path)
+        log("handoff_dropped", state)
+        budget_only(hook_input, session_id)
+        sys.exit(0)
     normalize_claims(state)
     questions = state.get("questions") or []
     open_blocking = [
@@ -711,9 +893,7 @@ def main():
     tokens = context_tokens(hook_input.get("transcript_path"))
     handed_off = bool(state.get("handoff"))
 
-    age = time.time() - float(state.get("created_at", 0))
-    if age > (PARKED_MAX_AGE_SECONDS if (open_blocking or handed_off)
-              else MAX_AGE_SECONDS):
+    if lease_expired(state):
         os.remove(state_path)
         drop_pins(state)
         log("expired", state)
@@ -731,16 +911,18 @@ def main():
         state["notice_sig"] = sig
         fired, why = auto_clear(state)
         save(state_path, state)
+        what = "session" if state.get("handoff_only") else "loop"
+        resume = resume_prompt(state) or "continue <ticket>"
         if fired:
             out({"systemMessage":
-                 f"📦 until: loop handed off — clearing this session and "
-                 f"continuing #{state.get('fizzy_card')} in a fresh one "
-                 f"(auto-clear, a few seconds)." + approvals_note(state)})
+                 f"📦 until: {what} handed off — clearing this session and "
+                 f"starting a fresh one with \"{resume}\" (auto-clear, a few "
+                 f"seconds)." + approvals_note(state)})
         out({"systemMessage":
-             f"📦 until: loop handed off — \"{state.get('goal', '?')}\". A "
-             f"fresh session adopts it on \"continue <ticket>\"; to keep "
-             f"working here instead, say so and the handoff flag is dropped."
-             + (f" (auto-clear skipped: {why})" if why else "")
+             f"📦 until: {what} handed off — \"{state.get('goal', '?')}\". "
+             f"Resume in a fresh session (`/clear`) with \"{resume}\"; to "
+             f"keep working here instead, say so and the handoff flag is "
+             f"dropped." + (f" (auto-clear skipped: {why})" if why else "")
              + approvals_note(state)})
 
     if open_blocking:

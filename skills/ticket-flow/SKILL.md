@@ -183,7 +183,7 @@ landed had stale "running" stubs and duplicate keys):
 ```bash
 L=~/.claude/skills/ticket-flow/log-route.py
 $L start --session <SESSION_ID> --ticket 3146 --phase impl --model haiku --lint pass
-#  -> {"route_id": "ab12cd34ef", "shadow": true, "shadow_model": "opus"}
+#  -> {"route_id": "ab12cd34ef", "shadow": false, "shadow_model": null}
 $L finish ab12cd34ef --tokens 111754 --duration 600 --outcome "green first try"
 ```
 
@@ -296,28 +296,30 @@ whichever comes first:
 At every boundary, update the ticket memory file *before* moving on — status
 at close-out only is too late. Prefer the subagent route (nothing needed
 from the user); use `/until handoff` when the main thread itself is the
-problem.
+problem. With no loop armed, the gate still asks at 200k. Follow its block:
+it names the exact `handoff_only` state file to write. That releases the
+session the same way, so auto-clear can start the fresh one.
 
-## Shadow sampling — calibrate the router with data
+## Shadow sampling — retired (opt-in for recalibration)
 
-`log-route.py start` decides: when its output says `"shadow": true`, also
-spawn a shadow agent of `shadow_model` with the identical brief, in an
-isolated worktree, with explicit instructions: **no PR, no push, no
-ticket/doc writes** — the shadow's diff dies with its worktree. The rule is
-a hash of session:ticket:phase (1 in 5) plus a catch-up that forces a
-shadow after 4 unshadowed impl routes; the old `ticket % 5 == 0` rule
-sampled nothing across 3129/3134/3137/3074/3146. When both finish:
+Shadow runs are off by default since 4 Dec 2026: `log-route.py start`
+always answers `"shadow": false`. They settled the routing question. Opus
+re-running Haiku on briefs that passed the lint was diff-equivalent 6/6.
+Haiku re-running Opus on briefs with gaps missed material behaviour 2/2. So
+keep routing by the 4-point lint. Most sampled routes could not be
+shadowed anyway (one bench device, shared staging, local-only branches).
+
+To recalibrate deliberately (a new model, or the lint changed), set
+`UNTIL_SHADOW=1` for the session or pass `start --shadow` on one route.
+Then spawn the other-tier agent with the identical brief, in an isolated
+worktree: **no PR, no push, no ticket/doc writes**. When both finish:
 
 ```bash
 $L shadow <route_id> --model opus --tokens N --duration S \
    --diff-equivalent yes|no --shadow-missed "..." --primary-missed "..."
 ```
 
-Skip only when the phase is credential-heavy, touches production, or the
-user asked for speed — and log it (`$L skip-shadow <route_id> --reason
-"..."`), never skip silently. Periodically (or when asked), run `$L summary`: if the cheap tier matches the expensive one on ≥90% of sampled
-briefs that passed the 4-point lint, the lint is calibrated; where shadows
-diverge, tighten the lint with whatever the brief was missing.
+`$L summary` prints the comparison view.
 
 ## Boundaries
 
