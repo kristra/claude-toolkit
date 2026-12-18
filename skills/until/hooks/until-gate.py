@@ -50,7 +50,10 @@ Extras, all deterministic:
     transcript (hook input "transcript_path"). At a phase boundary over the
     soft limit (150k) it requires a handoff note and a fresh context
     (subagent, or release the loop); over the hard limit (200k, then every
-    further 100k) it says so once, also in sessions with no loop armed.
+    further 10k) it blocks once per level, also in sessions with no loop
+    armed and on stops that would otherwise pass (waiting, parked, met).
+    The step is small on purpose: auto-compaction runs at about 217k, so a
+    100k step meant one notice per session and then a compaction.
     UNTIL_CTX_SOFT / UNTIL_CTX_HARD / UNTIL_CTX_STEP override;
     UNTIL_CTX_DISABLE=1 turns it off.
   - handoff without a loop: when the hard budget fires in a session with no
@@ -71,6 +74,15 @@ Extras, all deterministic:
     prompt-cache lifetime (UNTIL_CACHE_TTL_S, default 3600:
     sessions run with the 1-hour cache) over the soft
     context limit asks for a handoff first, once per wait.
+
+  - misnamed state: a Write/Edit by this session to a state file named for
+    another id (a scratchpad id, the previous session's id from a handoff
+    note or summary) is never read by the gate, so the loop silently never
+    runs. The gate scans the transcript tail for such writes: a non-UUID
+    name is moved to this session; anything else blocks once with the fix.
+  - auto-clear retry: a session that still stops after its auto-clear fired
+    was not cleared (the typer found a turn running, or the user was
+    typing). The gate re-fires it up to 3 times, then says so once.
 
 State files live in ~/.claude/until/state/<session_id>.json (_fallback.json
 when the in-session skill could not determine its session id). Set
@@ -110,7 +122,7 @@ WAIT_OVERDUE_MAX_NAGS = 2
 # hard = cut now; past hard, one more notice per further step.
 CTX_SOFT = int(os.environ.get("UNTIL_CTX_SOFT", 150_000))
 CTX_HARD = int(os.environ.get("UNTIL_CTX_HARD", 200_000))
-CTX_STEP = int(os.environ.get("UNTIL_CTX_STEP", 100_000))
+CTX_STEP = int(os.environ.get("UNTIL_CTX_STEP", 10_000))
 CTX_DISABLED = os.environ.get("UNTIL_CTX_DISABLE") == "1"
 CTX_DIR = os.path.join(os.path.dirname(STATE_DIR), "ctx")
 CTX_TAIL_BYTES = 4_000_000
@@ -122,6 +134,11 @@ AUTO_CLEAR = os.environ.get("UNTIL_AUTO_CLEAR") == "1"
 AUTO_CLEAR_CMD = os.environ.get("UNTIL_AUTO_CLEAR_CMD") or os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "auto-clear.sh")
 AUTO_CLEAR_NOTE_MAX_AGE = 1800  # the handoff note must be this fresh (s)
+# Still stopping this long after auto-clear fired = it did not clear.
+AUTO_CLEAR_RETRY_AFTER = 90
+AUTO_CLEAR_MAX_ATTEMPTS = 3
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-"
+                     r"[0-9a-f]{12}$")
 # Exit codes that mean the check itself could not run (not executable /
 # command not found). They say nothing about the goal, so they burn no try.
 BROKEN_CHECK_RCS = (126, 127)
@@ -185,6 +202,26 @@ def run_cmd(cmd, timeout, cwd):
         return 125, f"(command failed to run: {e})"
 
 
+_TAIL_CACHE = {}
+
+
+def transcript_tail(transcript_path):
+    """The transcript's last CTX_TAIL_BYTES as lines ([] when unreadable)."""
+    if not transcript_path:
+        return []
+    if transcript_path not in _TAIL_CACHE:
+        try:
+            with open(os.path.expanduser(transcript_path), "rb") as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                f.seek(max(0, size - CTX_TAIL_BYTES))
+                _TAIL_CACHE[transcript_path] = (
+                    f.read().decode("utf-8", "replace").splitlines())
+        except Exception:
+            _TAIL_CACHE[transcript_path] = []
+    return _TAIL_CACHE[transcript_path]
+
+
 def context_tokens(transcript_path):
     """Context size of the main thread's latest turn, from the transcript.
 
@@ -193,14 +230,7 @@ def context_tokens(transcript_path):
     """
     if not transcript_path or CTX_DISABLED:
         return None
-    try:
-        with open(os.path.expanduser(transcript_path), "rb") as f:
-            f.seek(0, os.SEEK_END)
-            size = f.tell()
-            f.seek(max(0, size - CTX_TAIL_BYTES))
-            lines = f.read().decode("utf-8", "replace").splitlines()
-    except Exception:
-        return None
+    lines = transcript_tail(transcript_path)
     for line in reversed(lines):
         if '"usage"' not in line:
             continue
@@ -279,7 +309,7 @@ def ctx_block_note(state, tokens, boundary):
         log("ctx_hard", state, extra={"tokens": tokens})
         return (f"\n\n📦 Context is {k}k tokens, over the hard budget "
                 f"({CTX_HARD // 1000}k): every further turn re-reads all of "
-                f"it. Write the handoff to the ticket memory file now "
+                f"it. " + repeat_note(tokens) + f"Write the handoff to the ticket memory file now "
                 f"({HANDOFF_FIELDS}); then push the remaining work of this "
                 f"phase into a subagent, or {release}.")
     return ""
@@ -302,13 +332,26 @@ def budget_only(hook_input, session_id):
     out({"decision": "block", "reason": budget_only_reason(session_id, tokens)})
 
 
+def repeat_note(tokens):
+    """Extra words once the hard budget has already been shown."""
+    if ctx_level(tokens) <= 2:
+        return ""
+    return ("REPEAT NOTICE: the session kept growing after the last one. "
+            "Auto-compaction runs at about 217k and keeps only a summary, so "
+            "this is the last cheap point to hand off. \"Finished\" no "
+            "longer applies if new work started since; hand off unless this "
+            "turn really is the last.\n")
+
+
 def budget_only_reason(session_id, tokens):
     now = int(time.time())
-    head = (f"[context budget — shown once at this level] This session's "
+    head = (f"[context budget — shown once per {CTX_STEP // 1000}k] This "
+            f"session's "
             f"context is {tokens // 1000}k tokens (hard budget "
             f"{CTX_HARD // 1000}k). Every further turn re-reads all of it, "
             f"and any pause over {CACHE_TTL_SECONDS // 60} min re-writes all "
-            f"of it.\nIf the work is finished or within a few turns of "
+            f"of it.\n" + repeat_note(tokens) + "If the work is finished or "
+            f"within a few turns of "
             f"finished, just say so and stop. If a background task or agent "
             f"of THIS session still has to report back, keep the session: "
             f"push the remaining multi-step work into subagents (Agent tool) "
@@ -341,6 +384,144 @@ def budget_only_reason(session_id, tokens):
         f"3. End the turn with ONE line: handoff written, resume with "
         f"\"continue <ticket>\" or \"continue from handoff <note path>\". "
         f"{tail}")
+
+
+def met_budget_block(state, tokens, message):
+    """A loop just finished: still hold the stop if the budget is due.
+
+    Without this, a loop that ends over the hard budget returns before any
+    budget check, and the session drifts into auto-compaction (081dd198 met
+    at 251k, then compacted with no notice).
+    """
+    sid = state.get("session_id")
+    if tokens is None or not sid or not ctx_hard_due(sid, tokens):
+        return
+    log("ctx_hard", state, extra={"tokens": tokens, "armed": False,
+                                  "after": "met"})
+    out({"decision": "block", "systemMessage": message,
+         "reason": message + "\n\n" + budget_only_reason(sid, tokens)})
+
+
+def armed_budget_block(state, state_path, tokens, situation):
+    """Parked or waiting stops pass without a check, but not past the budget.
+
+    3d09052c, b34bfdea and 081dd198 waited on a loop past 200k with no
+    notice at all and were auto-compacted. Blocks once per budget level.
+    """
+    note = ctx_block_note(state, tokens, boundary=False)
+    if not note:
+        return
+    save(state_path, state)
+    out({"decision": "block", "reason":
+         f"[/until — no try burned] The loop is {situation}, so there is "
+         f"nothing to check this stop." + note + approvals_note(state)})
+
+
+def _misname_marker(session_id):
+    return os.path.join(CTX_DIR, f"{session_id}.misnamed.json")
+
+
+def misnamed_writes(lines, session_id):
+    """State-file names this session's main thread wrote that are not its own.
+
+    Looks at Write/Edit/MultiEdit tool calls in the transcript tail whose
+    target is <STATE_DIR>/<name>.json with name != session_id.
+    """
+    try:
+        state_dir = os.path.realpath(STATE_DIR)
+    except Exception:
+        return []
+    names = []
+    for line in lines:
+        if '"tool_use"' not in line or ".json" not in line:
+            continue
+        try:
+            row = json.loads(line)
+        except Exception:
+            continue
+        if row.get("type") != "assistant" or row.get("isSidechain"):
+            continue
+        for item in (row.get("message") or {}).get("content") or []:
+            if (not isinstance(item, dict) or item.get("type") != "tool_use"
+                    or item.get("name") not in ("Write", "Edit", "MultiEdit")):
+                continue
+            path = str((item.get("input") or {}).get("file_path") or "")
+            if not path.endswith(".json"):
+                continue
+            try:
+                real = os.path.realpath(os.path.expanduser(path))
+            except Exception:
+                continue
+            if os.path.dirname(real) != state_dir:
+                continue
+            name = os.path.basename(real)[:-5]
+            if name not in (session_id, "_fallback") and name not in names:
+                names.append(name)
+    return names
+
+
+def misname_guard(hook_input, session_id):
+    """Catch loops armed under the wrong session id (see module docstring).
+
+    Returns nothing; may move a file into place or block once per name.
+    """
+    if not session_id or hook_input.get("stop_hook_active"):
+        return
+    names = misnamed_writes(
+        transcript_tail(hook_input.get("transcript_path")), session_id)
+    if not names:
+        return
+    marker = _misname_marker(session_id)
+    try:
+        with open(marker) as f:
+            seen = set(json.load(f))
+    except Exception:
+        seen = set()
+    fresh = [n for n in names if n not in seen
+             and os.path.isfile(os.path.join(STATE_DIR, f"{n}.json"))]
+    if not fresh:
+        return
+    try:
+        os.makedirs(CTX_DIR, exist_ok=True)
+        with open(marker, "w") as f:
+            json.dump(sorted(seen | set(fresh)), f)
+    except Exception:
+        pass
+    own = os.path.join(STATE_DIR, f"{session_id}.json")
+    blocked = []
+    for name in fresh:
+        path = os.path.join(STATE_DIR, f"{name}.json")
+        if not UUID_RE.match(name) and not os.path.exists(own):
+            # Not a session id at all (e.g. the scratchpad's number): no
+            # other session can own it, so it is this session's loop.
+            try:
+                with open(path) as f:
+                    state = json.load(f)
+                state["session_id"] = session_id
+                with open(own, "w") as f:
+                    json.dump(state, f)
+                os.remove(path)
+                log("misnamed_adopted", state, extra={"from": name})
+                continue
+            except Exception:
+                pass
+        blocked.append(name)
+    if not blocked:
+        return
+    log("misnamed_state", {"session_id": session_id},
+        extra={"names": blocked})
+    files = ", ".join(os.path.join(STATE_DIR, f"{n}.json") for n in blocked)
+    out({"decision": "block", "reason":
+         f"[/until] This session wrote {files}, but its session id is "
+         f"{session_id}: the gate only reads {own}, so that loop is NOT "
+         f"running here. This session's id is {session_id} (the gate reads "
+         f"it from the hook input; trust it over anything else, including "
+         f"$CLAUDE_CODE_SESSION_ID). An id from a handoff note, an earlier "
+         f"summary or the scratchpad path is not yours. If the file is your "
+         f"loop, move it to {own} "
+         f"(and set \"session_id\" to {session_id}). If it belongs to "
+         f"another live session, put back what you changed. Then finish the "
+         f"turn."})
 
 
 def lease_expired(state, now=None):
@@ -820,7 +1001,12 @@ def auto_clear(state):
         os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
         errlog = open(os.path.join(os.path.dirname(LOG_PATH),
                                    "auto-clear.log"), "a")
-        subprocess.Popen(
+        attempt = int(handoff.get("auto_clear_attempts") or 0) + 1
+        errlog.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} session="
+                     f"{state.get('session_id')} attempt={attempt} "
+                     f"prompt={prompt!r}: ")
+        errlog.flush()
+        proc = subprocess.Popen(
             [AUTO_CLEAR_CMD, "--session", term, "--delay", "3", "--wait", "30",
              prompt],
             stdin=subprocess.DEVNULL, stdout=errlog, stderr=errlog,
@@ -830,10 +1016,40 @@ def auto_clear(state):
         log("auto_clear_skipped", state, extra={"why": str(e)})
         return False, str(e)
     handoff["auto_clear_at"] = time.time()
+    handoff["auto_clear_pid"] = proc.pid
+    handoff["auto_clear_attempts"] = attempt
     log("auto_clear", state, extra={"card": card, "prompt": prompt,
                                     **({"armed": False}
                                        if state.get("handoff_only") else {})})
     return True, None
+
+
+def retry_auto_clear(state):
+    """This session stopped again after auto-clear fired: it was not cleared.
+
+    A successful clear starts a new session id, so the old one never stops
+    again. 103d3ec4 (14 Dec): the typer found a turn running ("session
+    busy"), never retried, and the session ran 3 h with a silent handoff
+    flag. Re-fire up to AUTO_CLEAR_MAX_ATTEMPTS, then say so once.
+    Returns True when the notice must be shown again.
+    """
+    handoff = state.get("handoff")
+    if not isinstance(handoff, dict) or not handoff.get("auto_clear_at"):
+        return False
+    if time.time() - float(handoff["auto_clear_at"]) < AUTO_CLEAR_RETRY_AFTER:
+        return False
+    attempts = int(handoff.get("auto_clear_attempts") or 1)
+    if attempts < AUTO_CLEAR_MAX_ATTEMPTS:
+        handoff.pop("auto_clear_at", None)
+        handoff.pop("auto_clear_pid", None)
+        log("auto_clear_retry", state, extra={"attempt": attempts + 1})
+        return True
+    if not handoff.get("auto_clear_skipped"):
+        handoff["auto_clear_skipped"] = (
+            f"tried {attempts} times and this session is still here")
+        log("auto_clear_gave_up", state, extra={"attempts": attempts})
+        return True
+    return False
 
 
 def notice_sig(kind, items, state):
@@ -857,6 +1073,7 @@ def main():
     session_id = hook_input.get("session_id") or ""
     if not hook_input.get("stop_hook_active"):
         sweep(session_id)
+    misname_guard(hook_input, session_id)
     candidates = []
     if session_id:
         candidates.append(os.path.join(STATE_DIR, f"{session_id}.json"))
@@ -903,13 +1120,17 @@ def main():
     if handed_off:
         # Released for a fresh session to adopt (ticket-nudge does that on
         # "continue <ticket>"): no check, no tries, 7-day lease.
+        retry = retry_auto_clear(state)
         sig = ["handoff"]
-        repeat = state.get("notice_sig") == sig
+        repeat = state.get("notice_sig") == sig and not retry
         log("handed_off", state, extra={"repeat": True} if repeat else None)
         if repeat:
+            save(state_path, state)
             out({})
         state["notice_sig"] = sig
         fired, why = auto_clear(state)
+        if not fired and not why and retry:
+            why = (state.get("handoff") or {}).get("auto_clear_skipped")
         save(state_path, state)
         what = "session" if state.get("handoff_only") else "loop"
         resume = resume_prompt(state) or "continue <ticket>"
@@ -928,6 +1149,8 @@ def main():
     if open_blocking:
         # Blocked on decisions, not on work: allow the stop cleanly,
         # burn no tries, keep the state parked until answers land.
+        armed_budget_block(state, state_path, tokens,
+                           "parked on open decisions")
         sig = notice_sig("park", open_blocking, state)
         repeat = state.get("notice_sig") == sig
         log("parked", state, extra={"repeat": True} if repeat else None)
@@ -1006,6 +1229,8 @@ def main():
                  f"\"<path>\"}} in the state file and tell the user in ONE "
                  f"line to come back with \"continue <ticket>\" in a fresh "
                  f"session." + approvals_note(state)})
+        armed_budget_block(state, state_path, tokens, "waiting on "
+                           + str(waits[0].get("what", waits[0].get("id"))))
         sig = notice_sig("wait", waits, state)
         repeat = state.get("notice_sig") == sig
         log("waiting", state, extra={"waits": [w.get("id") for w in waits],
@@ -1025,9 +1250,10 @@ def main():
             os.remove(state_path)
             drop_pins(state)
             log("met", state, 0)
-            out({"systemMessage":
-                 f"✅ until: all {len(phases)} phases met — "
-                 f"{state.get('goal', '?')}" + approvals_note(state)})
+            msg = (f"✅ until: all {len(phases)} phases met — "
+                   f"{state.get('goal', '?')}" + approvals_note(state))
+            met_budget_block(state, tokens, msg)
+            out({"systemMessage": msg})
         # Either no check at all (v1 corrupt state) or every remaining phase
         # depends on an exhausted one: the loop cannot progress on its own.
         os.remove(state_path)
@@ -1126,9 +1352,10 @@ def main():
             os.remove(state_path)
             drop_pins(state)
             log("met", state, rc, {"phase": phase["id"]})
-            out({"systemMessage":
-                 f"✅ until: goal met — {state.get('goal', '?')}"
-                 + approvals_note(state)})
+            msg = (f"✅ until: goal met — {state.get('goal', '?')}"
+                   + approvals_note(state))
+            met_budget_block(state, tokens, msg)
+            out({"systemMessage": msg})
 
         save(state_path, state)
         nxt, _ = active_phase(state)

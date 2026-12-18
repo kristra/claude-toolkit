@@ -1,7 +1,7 @@
 #!/bin/sh
 # auto-clear.sh: type "/clear" and a follow-up prompt into one iTerm session.
 #
-# PROTOTYPE. Not wired into the gate. Claude Code has no way for a hook or
+# Launched by until-gate.py on handoff (UNTIL_AUTO_CLEAR=1). Claude Code has no way for a hook or
 # the model to run /clear, so this types it from outside, through iTerm's
 # AppleScript `write text`, addressed to the session by its unique id (it
 # does not need focus). Needs macOS automation permission for iTerm, once.
