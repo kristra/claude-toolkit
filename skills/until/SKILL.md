@@ -109,9 +109,13 @@ evidence) for criteria that are objectively checkable.
    alongside the hook); without it the ~/.claude write guard blocks arming
    the loop.
 
-   `<SESSION_ID>`: your scratchpad directory path (listed in your system
-   prompt) ends in the session UUID — use that. If you genuinely cannot
-   determine it, name the file `_fallback.json`.
+   `<SESSION_ID>`: run `echo $CLAUDE_CODE_SESSION_ID` (with the `date +%s`
+   above) and use exactly that. Do NOT take it from the scratchpad path
+   (it often has no session id in it), from a handoff note, or from an
+   earlier summary (those name the PREVIOUS session). A loop under the
+   wrong name never runs; the gate catches such writes on the next stop
+   and its message names the real id: use that one if it differs.
+   Only if the variable is empty, name the file `_fallback.json`.
 4. **Work the task.** End your turn at natural checkpoints — the hook
    re-checks on every stop, and a blocked stop costs one try (phase
    transitions are free). Don't burn tries by stopping when you already know
@@ -222,9 +226,11 @@ transcript on every stop and enforces a budget:
 
 - **Phase boundary over 150k** → the advance message tells you not to work
   the next phase in this context.
-- **Over 200k anywhere** (then once per further 100k) → said once, appended
-  to the next block message; in a session with no loop armed it is a
-  one-time block of its own.
+- **Over 200k anywhere**, then again every further 10k → appended to the
+  next block message; on stops that would otherwise pass (no loop armed,
+  waiting, parked, goal just met) it is a block of its own. Auto-compaction
+  runs at about 217k, so the repeat at 210k is the last cheap cut: from the
+  second notice on, "finished" only counts if this turn really is the last.
 - **A wait with `expect_s` over the cache lifetime, over 150k** → asked once
   to hand off before idling.
 
@@ -253,8 +259,12 @@ What to do when told:
    the handoff flag while a background task or agent of this session still
    has to report back. If the gate says "auto-clear skipped", tell the user
    the one-line `/clear` instruction as before.
-3. If the user keeps working in this session anyway, remove `"handoff"` from
-   the state so the gate evaluates again.
+3. If the user keeps working in this session anyway, the ticket-nudge hook
+   cancels the handoff on their next prompt (a `handoff_only` file is
+   removed, a loop just loses the flag) and stops a pending auto-clear. The
+   gate asks again at the next 10k step; update the note then. If the
+   session still stops 90 s after auto-clear fired with no prompt in
+   between, the gate fires it again, up to 3 times, then says so.
 
 **No loop armed.** At 200k the one-time block also covers sessions without a
 loop. Releasing works the same way, but there is no loop to hand over. The

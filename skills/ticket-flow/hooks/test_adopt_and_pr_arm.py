@@ -165,5 +165,34 @@ out = run("pr-arm-nudge.py", {"tool_name": "Bash", "session_id": "p6",
                                "tool_response": "Creating...\n" + URL})
 check("pr-arm handles string response", "412" in out)
 
+# K. the user keeps talking in a session that released itself
+import signal as _signal
+import time as _time
+typer = subprocess.Popen(["sleep", "60"], start_new_session=True)
+put("keep1", {"handoff_only": True, "session_id": "keep1", "goal": "g",
+              "fizzy_card": None,
+              "handoff": {"at": 1, "note": "/x.md", "auto_clear_pid": typer.pid}})
+out = nudge("1939 conflicted", "keep1")
+_time.sleep(0.2)
+check("keep talking: handoff_only release removed", get("keep1") is None)
+check("keep talking: pending typer killed", typer.poll() is not None)
+check("keep talking: model told", "cancelled" in out)
+
+put("keep2", {**loop, "session_id": "keep2", "fizzy_card": 4239,
+              "handoff": {"at": 1, "note": "/x.md"}})
+out = nudge("what other outstanding task?", "keep2")
+s = get("keep2")
+check("keep talking: armed loop kept, flag dropped",
+      s is not None and "handoff" not in s and "cancelled" in out)
+os.remove(os.path.join(STATE, "keep2.json"))
+
+put("keep3", {"handoff_only": True, "session_id": "keep3", "goal": "g",
+              "handoff": {"at": 1, "note": "/x.md"}})
+check("slash command does not cancel", nudge("/clear", "keep3") == ""
+      and get("keep3") is not None)
+out = nudge("continue 3988", "other-session")
+check("another session's prompt does not cancel", get("keep3") is not None)
+os.remove(os.path.join(STATE, "keep3.json"))
+
 print(f"\n{ok} passed, {fail} failed")
 sys.exit(1 if fail else 0)

@@ -28,10 +28,18 @@ release itself at the context budget by writing a "handoff_only" state
 state instead of adopting it (there is no loop to move) and points the new
 session at the note; non-ticket work resumes with "continue from handoff
 <note path>", which this hook answers the same way, without a ticket nudge.
+
+Keep working here: when the user sends a prompt in a session whose OWN state
+is released (handoff set), they are carrying on in this session, so the
+release is cancelled (handoff_only files are removed, a loop keeps running
+with the flag dropped) and a pending auto-clear typer is killed. 103d3ec4
+(14 Dec) ran 3 h with a stale flag after the user typed over the auto-clear.
+Slash commands are ignored (auto-clear's own /clear must not cancel).
 """
 import json
 import os
 import re
+import signal
 import sys
 import time
 
@@ -89,6 +97,44 @@ def resume_from_note(note):
     return (f"[ticket-nudge] Resuming work an earlier session handed off at "
             f"its context budget. Read the handoff note {note} FIRST and "
             f"continue from its next step; do not re-derive what it records.")
+
+
+def cancel_own_release(session, prompt, ticket=None):
+    """The user kept talking in a session that released itself. Returns a note."""
+    if not session or session == "_nosession" or prompt.lstrip().startswith("/"):
+        return None
+    path = os.path.join(STATE_DIR, f"{session}.json")
+    try:
+        with open(path) as f:
+            state = json.load(f)
+    except Exception:
+        return None
+    handoff = state.get("handoff")
+    if not handoff:
+        return None
+    pid = handoff.get("auto_clear_pid") if isinstance(handoff, dict) else None
+    if pid:
+        try:
+            os.killpg(int(pid), signal.SIGTERM)  # typer runs in its own group
+        except Exception:
+            pass
+    if ticket and str(state.get("fizzy_card")) == str(ticket):
+        return None  # "continue <its ticket>" here: adopt() takes it over
+    try:
+        if state.get("handoff_only"):
+            os.remove(path)
+        else:
+            state.pop("handoff", None)
+            state.pop("notice_sig", None)
+            with open(path, "w") as f:
+                json.dump(state, f)
+    except Exception:
+        return None
+    return ("[ticket-nudge] This session had handed itself off at its context "
+            "budget, but the user kept talking here, so the handoff is "
+            "cancelled" + (" and the pending auto-clear stopped" if pid else "")
+            + ". Answer the user here. The gate asks for a fresh handoff at the "
+            "next budget step; update the note then.")
 
 
 def find_ticket(prompt):
@@ -176,19 +222,30 @@ def main():
     except Exception:
         return
     prompt = data.get("prompt") or ""
+    cancelled = cancel_own_release(data.get("session_id") or "", prompt,
+                                   find_ticket(prompt))
+    lead = cancelled + "\n" if cancelled else ""
     m = HANDOFF_RE.match(prompt)
     if m:
         print(json.dumps({"hookSpecificOutput": {
             "hookEventName": "UserPromptSubmit",
-            "additionalContext": resume_from_note(m.group(1))}}))
+            "additionalContext": lead + resume_from_note(m.group(1))}}))
         return
     ticket = find_ticket(prompt)
     if not ticket:
+        if cancelled:
+            print(json.dumps({"hookSpecificOutput": {
+                "hookEventName": "UserPromptSubmit",
+                "additionalContext": cancelled}}))
         return
     session = data.get("session_id") or "_nosession"
     adopted = adopt(ticket, session) if session != "_nosession" else None
     marker = os.path.join(NUDGE_DIR, f"{session}-{ticket}")
     if os.path.exists(marker) and not adopted:
+        if cancelled:
+            print(json.dumps({"hookSpecificOutput": {
+                "hookEventName": "UserPromptSubmit",
+                "additionalContext": cancelled}}))
         return
     try:
         os.makedirs(NUDGE_DIR, exist_ok=True)
@@ -197,7 +254,7 @@ def main():
         pass
     print(json.dumps({"hookSpecificOutput": {
         "hookEventName": "UserPromptSubmit",
-        "additionalContext": (
+        "additionalContext": lead + (
             f"[ticket-nudge] This prompt starts or resumes work on Fizzy "
             f"#{ticket}. Invoke the ticket-flow skill first (it loads the "
             f"fizzy skill itself) unless ticket-flow is already driving "

@@ -686,5 +686,137 @@ check("sweep runs at most once an hour", os.path.exists(dead3))
 for p_ in (young_parked, busy, dead3):
     os.remove(p_)
 
+# ---- 25. budget repeats every 10k (compaction runs at ~217k) ----
+check("10k step: 200k blocks", gate2(201_000, sid="step1").get("decision") == "block")
+check("10k step: same 10k silent", gate2(208_000, sid="step1") == {})
+r = gate2(211_000, sid="step1")
+check("10k step: 210k blocks again with REPEAT wording",
+      r.get("decision") == "block" and "REPEAT NOTICE" in r.get("reason", ""))
+r = gate2(201_000, sid="step2")
+check("first notice has no REPEAT wording", "REPEAT" not in r.get("reason", ""))
+
+# ---- 26. stops that pass without a check still honour the budget ----
+SP2 = os.path.join(STATE_DIR, "arm1.json")
+
+
+def put_arm(st):
+    with open(SP2, "w") as f:
+        json.dump({**base, "session_id": "arm1", **st}, f)
+
+
+put_arm({"goal": "wait loop", "check_cmd": "false", "max_tries": 3,
+         "tries_used": 0, "waiting_on": [{"id": 1, "what": "CI run",
+                                          "since": time.time()}]})
+r = gate2(205_000, sid="arm1")
+check("waiting stop over budget blocks", r.get("decision") == "block"
+      and "waiting on CI run" in r.get("reason", "")
+      and "over the hard budget" in r["reason"])
+r = gate2(206_000, sid="arm1")
+check("waiting stop same level: plain waiting notice",
+      r.get("decision") != "block")
+put_arm({"goal": "park loop", "check_cmd": "false", "max_tries": 3,
+         "tries_used": 0, "questions": [{"id": 1, "q": "which bench?"}]})
+r = gate2(215_000, sid="arm1")
+check("parked stop over budget blocks", r.get("decision") == "block"
+      and "parked" in r.get("reason", ""))
+put_arm({"goal": "met loop", "check_cmd": "true", "max_tries": 3,
+         "tries_used": 0})
+r = gate2(225_000, sid="arm1")
+check("met over budget: blocks, keeps the met message",
+      r.get("decision") == "block" and "goal met" in r.get("systemMessage", "")
+      and "handoff_only" in r.get("reason", "")
+      and not os.path.exists(SP2))
+put_arm({"goal": "met under", "check_cmd": "true", "max_tries": 3,
+         "tries_used": 0})
+r = gate2(120_000, sid="arm1")
+check("met under budget: plain met", "goal met" in r.get("systemMessage", "")
+      and r.get("decision") != "block")
+
+# ---- 27. loops armed under the wrong session id ----
+OWN = "11111111-2222-3333-4444-555555555555"
+OTHER = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+
+
+def misname_transcript(names, tokens=50_000):
+    rows = [{"type": "assistant", "message": {"model": "m", "content": [
+        {"type": "tool_use", "name": "Write", "input": {
+            "file_path": os.path.join(STATE_DIR, n + ".json"),
+            "content": "{}"}}]}} for n in names]
+    rows.append({"type": "assistant", "message": {"model": "m", "usage": {
+        "input_tokens": tokens}}})
+    with open(TP, "w") as f:
+        f.write("\n".join(json.dumps(r) for r in rows) + "\n")
+    return TP
+
+
+def gate3(sid, path):
+    p = subprocess.run(["python3", GATE], input=json.dumps(
+        {"session_id": sid, "transcript_path": path}),
+        capture_output=True, text=True, env=ENV)
+    return json.loads(p.stdout) if p.stdout.strip() else {}
+
+
+scratch = os.path.join(STATE_DIR, "782879589979.json")
+with open(scratch, "w") as f:
+    json.dump({**base, "session_id": "782879589979", "goal": "scratch id",
+               "check_cmd": "false", "max_tries": 3, "tries_used": 0}, f)
+r = gate3(OWN, misname_transcript(["782879589979"]))
+own_path = os.path.join(STATE_DIR, OWN + ".json")
+check("non-UUID misnamed state is moved to this session",
+      not os.path.exists(scratch) and os.path.exists(own_path)
+      and json.load(open(own_path))["session_id"] == OWN)
+check("moved loop is evaluated this stop", r.get("decision") == "block"
+      and "scratch id" in r.get("reason", ""))
+os.remove(own_path)
+
+other_path = os.path.join(STATE_DIR, OTHER + ".json")
+with open(other_path, "w") as f:
+    json.dump({**base, "session_id": OTHER, "goal": "predecessor",
+               "handoff": {"at": time.time(), "note": "/x"}}, f)
+r = gate3(OWN, misname_transcript([OTHER]))
+check("UUID misnamed state blocks with the fix",
+      r.get("decision") == "block" and OTHER in r.get("reason", "")
+      and f"This session's id is {OWN}" in r["reason"]
+      and os.path.exists(other_path))
+check("misnamed warning shown once", gate3(OWN, misname_transcript([OTHER])) == {})
+check("own and fallback writes are fine",
+      gate3("cccccccc-0000-0000-0000-000000000000",
+            misname_transcript(["cccccccc-0000-0000-0000-000000000000",
+                                "_fallback"])) == {})
+r = gate3("dddddddd-0000-0000-0000-000000000000",
+          misname_transcript(["gone-already"]))
+check("write to a file that no longer exists: silent", r == {})
+os.remove(other_path)
+
+# ---- 28. auto-clear retries when the session is still here ----
+ac_state(handoff={"at": time.time(), "note": NOTE,
+                  "auto_clear_at": time.time() - 200,
+                  "auto_clear_attempts": 1})
+r = ac_gate()
+check("auto-clear re-fires after a failed clear",
+      "auto-clear" in r.get("systemMessage", "")
+      and "continue 3229" in typed()
+      and read()["handoff"].get("auto_clear_attempts") == 2
+      and bool(read()["handoff"].get("auto_clear_pid")))
+ac_state(handoff={"at": time.time(), "note": NOTE,
+                  "auto_clear_at": time.time() - 30,
+                  "auto_clear_attempts": 1})
+check("auto-clear does not re-fire within 90 s",
+      ac_gate() == {} or "continue" not in typed())
+st = read(); st["notice_sig"] = ["handoff"]; write(st)
+check("recent fire: repeat stays silent", ac_gate() == {} and typed() == "")
+ac_state(handoff={"at": time.time(), "note": NOTE,
+                  "auto_clear_at": time.time() - 200,
+                  "auto_clear_attempts": 3}, notice_sig=["handoff"])
+r = ac_gate()
+check("auto-clear gives up after 3, says so once",
+      "tried 3 times" in r.get("systemMessage", "") and typed() == "")
+check("gave-up notice not repeated", ac_gate() == {})
+log_rows = [json.loads(l) for l in open(os.path.join(TMP, "log.jsonl"))]
+check("auto-clear.log line carries time + session",
+      any("session=" in l and "attempt=" in l
+          for l in open(os.path.join(TMP, "auto-clear.log"))))
+os.remove(SP)
+
 print(f"\n{ok} passed, {fail} failed")
 sys.exit(1 if fail else 0)
