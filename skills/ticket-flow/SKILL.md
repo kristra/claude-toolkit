@@ -249,9 +249,10 @@ task?" and "is the setup ready?" are prompts the user should never need.
 
 **Pre-approved — never ask, never park for these:** committing and pushing
 a non-default fix/feature branch (signed per repo convention), opening or
-updating the PR, and re-running flaky CI. These are reversible. The consent
-moments are merging, deploying, force-pushes, deletions, and anything
-touching data or systems outside the repo. (First-run evidence: a push
+updating the PR, re-running flaky CI, and the post-merge cleanup below.
+These are reversible. The consent moments are merging, deploying,
+force-pushes, other deletions, and anything touching data or systems
+outside the repo. (First-run evidence: a push
 question cost a 25-minute stall that this rule deletes.)
 
 **UI verification runs on jev, not by hand.** For any phase or probe that
@@ -278,8 +279,38 @@ close-out failed regardless of the work's quality.
 
 Also: update the ticket memory file (status, PRs, amend_log summary if
 "done" evolved, claims worth keeping), and — only if they ask — comment
-status on the card. Queue cleanup commands (branch deletion, worktree
-removal) as approvals where they are destructive.
+status on the card. Cleanup waits for the merge, then runs without
+asking (next section).
+
+## Post-merge cleanup — pre-approved, never ask
+
+The moment you learn a PR of this ticket is merged (the user says so,
+`gh pr view` shows it, a wait or approval for the merge resolves), clean up
+after it in the same turn. Do not queue an approval, do not ask "want me to
+clean up?". Clean each PR as it merges; do not wait for its siblings.
+
+For each merged PR, on the machine where its worktree lives:
+
+1. `gh pr view <n> --json state,headRefName,headRefOid` → `state` must be
+   `MERGED`. Open or closed-unmerged: touch nothing.
+2. Safety check on the worktree for `headRefName`: no tracked changes and
+   no untracked non-ignored files (`git status --porcelain` empty), and the
+   local branch tip equals `headRefOid` or is its ancestor. If either fails,
+   skip that worktree and say why in one line. Never `--force`, never
+   `git stash` it away.
+3. `git worktree remove <path>` (on dev, via the `~/nimbly/...` path, not
+   `/opt/nimbly`), then `git branch -D <branch>` — `-D` because squash
+   merges make `-d` refuse; step 2 is the safety.
+4. If the remote branch still exists (`git ls-remote --exit-code --heads
+   origin <branch>`), `git push origin --delete <branch>`. Then
+   `git fetch --prune`.
+5. Stop what this ticket started for itself by its own task/process id
+   (local servers, tunnels, test containers); never shared services.
+6. One line in the reply — `Cleaned: <worktree>, <branch> (local+remote)` —
+   and the same in the ticket memory file.
+
+Only worktrees and branches this ticket created are in scope. Anything else
+that looks stale belongs to the prune-worktrees skill, on request.
 
 ## Context budget — when a phase boundary is forced
 
