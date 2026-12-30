@@ -463,6 +463,13 @@ def rows_for(data, labels):
 def hand_labels():
     found = [f for d in (OUT, os.path.expanduser("~/Downloads"))
              for f in glob.glob(os.path.join(d, "pipeline-labels*.json"))]
+    try:
+        os.listdir(os.path.expanduser("~/Downloads"))
+    except PermissionError:
+        print(f"macOS blocks this terminal from ~/Downloads: move "
+              f"pipeline-labels.json to {OUT}")
+    except FileNotFoundError:
+        pass
     if not found:
         return {}
     newest = max(found, key=os.path.getmtime)
