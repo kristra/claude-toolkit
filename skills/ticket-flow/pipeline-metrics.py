@@ -370,7 +370,7 @@ button{font:inherit;padding:8px 14px;margin:4px 4px 4px 0}button.on{outline:3px 
 <script>const D=__DATA__,K='labels-__KEY__';let L={},i=0;try{L=JSON.parse(localStorage[K]||'{}')}catch(e){}
 const $=x=>document.getElementById(x);while(i<D.length-1&&L[D[i].id])i++;
 function show(){const m=D[i];$('p').textContent=`${i+1} of ${D.length} · ${Object.keys(L).length} labelled · #${m.ticket||'?'} · ${m.ts.slice(0,16)}`;
-$('c').innerHTML='<div class=b></div><div class=u></div>';$('c').children[0].textContent='Agent: …'+m.before;$('c').children[1].textContent=m.text;
+$('c').innerHTML='<div class=b></div><div class=u></div>';$('c').children[0].textContent='Agent: …'+m.before;$('c').children[1].textContent=m.text;$('c').children[0].scrollTop=1e6;
 document.querySelectorAll('[data-l]').forEach(b=>b.className=L[m.id]==b.dataset.l?'on':'')}
 function set(l){L[D[i].id]=l;try{localStorage[K]=JSON.stringify(L)}catch(e){}move(1)}
 function move(d){i=Math.min(D.length-1,Math.max(0,i+d));show()}
