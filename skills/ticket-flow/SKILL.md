@@ -231,8 +231,11 @@ The gate advances the DAG automatically; your job per stop:
   blocked. Production deploys are NEVER yours to trigger.
 
 **Waits on the user's hands** (plug in, reflash, log in, approve in a
-browser): say what you need once, then follow "Waiting on the human's hands"
-in the until skill — a background probe resumes the work when it happens.
+browser): every such request gets a background watcher before you end the turn,
+even when it is optional, not your blocker, or one item in a list. In short:
+Bash with `run_in_background`, e.g. `until ssh dev.skynet.nimbly 'aws sts
+get-caller-identity' >/dev/null 2>&1; do sleep 15; done`. More probes are under
+"Waiting on the human's hands" in the until skill. The stop gate checks this.
 "done", "plugged in" and "aws login done" are prompts to design away.
 
 **Credentials: ask where, never hunt.** When you lack a credential or do not

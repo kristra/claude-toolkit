@@ -292,20 +292,45 @@ carrying 300k of stale context costs every turn after.
 
 ## Waiting on the human's hands
 
-When the next step is physical or on the user's side (plug in a device,
-reflash, `aws login`, approve in a browser), do not ask them to type "done":
+Whenever you ask the user to do something by hand (`aws login`, plug in or
+unlock a device, reflash, store a key, approve in a browser, merge a PR),
+start a watcher for it **before** you end the turn. This holds for every such
+request, not only your main blocker: also when it is optional, when you can
+carry on without it, and when it is item 4 in a list of questions.
 
-1. Say once, in one line, what you need them to do.
-2. Start a background probe that exits when it is true — Bash with
-   `run_in_background`, e.g.
-   `until ls /dev/cu.usbmodem* >/dev/null 2>&1; do sleep 3; done` or
-   `until aws sts get-caller-identity >/dev/null 2>&1; do sleep 10; done`.
-   The harness re-invokes you when it exits, so the work resumes by itself.
-3. Register it: `/until wait <id> "<what>" --probe "<same test, one shot>"
-   --expect <seconds>`. The gate ends the wait when the probe passes.
+1. Say once, in one line, what you need them to do, and that you are watching
+   for it. Never write "tell me when it's done".
+2. Start a background probe that exits when it is true: Bash with
+   `run_in_background`. The harness re-invokes you when it exits, so the work
+   resumes by itself.
+   - AWS login on the dev server: `until ssh -o ConnectTimeout=10
+     dev.skynet.nimbly 'aws sts get-caller-identity' >/dev/null 2>&1; do
+     sleep 15; done` (without the ssh for a login on this Mac)
+   - Android connected: `until adb devices | grep -q '<serial>.*device$'; do
+     sleep 5; done`
+   - Android unlocked: `until adb -s <serial> shell dumpsys window | grep -q
+     'mDreamingLockscreen=false'; do sleep 5; done`
+   - iPhone connected: `until ioreg -p IOUSB -l -w0 | grep -q '"USB Product
+     Name" = "iPhone"'; do sleep 5; done` (devicectl also lists phones paired
+     over Wi-Fi, and its state is not simply "connected")
+   - serial board / box on the LAN: `ls /dev/cu.usbmodem*` / `ping -c1 <ip>`
+   - key stored: `aws ssm get-parameter --name <name> --query Parameter.Name`
+     (never print the value)
+   - PR merged: `until gh pr view <n> --repo <r> --json state --jq .state |
+     grep -qE 'MERGED|CLOSED'; do sleep 60; done`
+   Run the probe once first: it must fail now, or it proves nothing.
+3. If a loop is armed, register it too: `/until wait <id> "<what>" --probe
+   "<same test, one shot>" --expect <seconds>`. This alone does not wake you;
+   the background probe does.
 
 Use this only where a command can really observe the event; a judgment
-("is the room quiet enough?") is still a question for the user.
+("is the room quiet enough?") is still a question for the user. When nothing
+can observe it, say so in one line.
+
+The stop gate enforces this (`hooks/watch_guard.py`), with or without a loop:
+a final message that asks for a login, a plug-in, an unlock or a stored key
+while no matching wait runs is blocked once per user prompt. PR merges and
+browser approvals are not enforced, only expected.
 
 ## Check integrity — the judge is pinned
 

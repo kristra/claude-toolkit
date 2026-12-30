@@ -84,6 +84,11 @@ Extras, all deterministic:
     was not cleared (the typer found a turn running, or the user was
     typing). The gate re-fires it up to 3 times, then says so once.
 
+  - watcher guard (watch_guard.py): a final message that asks for a login, a
+    plug-in, an unlock or a stored key while no background wait covers it is
+    blocked once per user prompt, loop or no loop. UNTIL_WATCH_GUARD=0 turns
+    it off.
+
 State files live in ~/.claude/until/state/<session_id>.json (_fallback.json
 when the in-session skill could not determine its session id). Set
 UNTIL_STATE_DIR to override the directory (used by tests).
@@ -1064,6 +1069,23 @@ def save(state_path, state):
         json.dump(state, f)
 
 
+def watch_guard(hook_input, session_id):
+    """Block once when the user was asked for hands-on work with no watcher."""
+    if os.environ.get("UNTIL_WATCH_GUARD") == "0":
+        return
+    try:
+        import watch_guard as wg
+        kinds, reason = wg.nudge(hook_input, os.path.join(
+            os.path.dirname(STATE_DIR), "watch", f"{session_id or '_'}.json"))
+    except Exception as e:  # never let the guard break the gate
+        log("watch_guard_error", {"session_id": session_id},
+            extra={"error": str(e)[:200]})
+        return
+    if kinds:
+        log("watch_missing", {"session_id": session_id}, extra={"kinds": kinds})
+        out({"decision": "block", "reason": reason})
+
+
 def main():
     try:
         hook_input = json.load(sys.stdin)
@@ -1080,6 +1102,7 @@ def main():
     candidates.append(os.path.join(STATE_DIR, "_fallback.json"))
     state_path = next((p for p in candidates if os.path.isfile(p)), None)
     if not state_path:
+        watch_guard(hook_input, session_id)
         budget_only(hook_input, session_id)
         sys.exit(0)
 
@@ -1116,6 +1139,9 @@ def main():
         log("expired", state)
         out({"systemMessage": "until: stale goal state discarded: "
                               + str(state.get("goal", "?"))})
+
+    if not handed_off:  # a released session must not start new waits
+        watch_guard(hook_input, session_id)
 
     if handed_off:
         # Released for a fresh session to adopt (ticket-nudge does that on
